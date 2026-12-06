@@ -17,7 +17,7 @@ pre-declared slices: matches of "rebuilt" teams (>= 2 of the first 2026 five not
 five, or no 2025 five) in their first 60 days of 2026; and every other 2026 match.
 
 Usage: python scripts/rebuild_fixes.py --db ../thunderedge/data/valorant_stats.db \
-          --out ../thunderedge/research/out/rebuild_fixes.json
+          --out ../thunderedge/research/out/rebuild_fixes.json [--set side --out .../side_offset.json]
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ import numpy as np
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.rating_eval import boot, load  # noqa: E402
-from scripts.strength_timeline import load_perf, load_t2, map_ll, run  # noqa: E402
+from scripts.strength_timeline import load_perf, load_picks, load_t2, map_ll, run  # noqa: E402
 from scripts.walkforward_eval import ll, load_matches  # noqa: E402
 from src.rating.dp_table import MapTable  # noqa: E402
 from src.rating.engine import EngineParams  # noqa: E402
@@ -43,6 +43,13 @@ FIXES = {
     "shrink": {"season_shrink": [0.0, 0.1, 0.25, 0.5]},
     "rebuild": {"rebuild_pen": [0.0, 0.05, 0.1, 0.2, 0.4], "rebuild_days": [60.0, 120.0, 240.0]},
     "early": {"early_boost": [0.0, 0.5, 1.0, 2.0, 4.0], "early_maps": [5, 10, 20]},
+}
+SETS = {
+    "rebuild": FIXES,
+    # team attack/defence lean (engine v0_side / q_side); single fix, same procedure and keep rule
+    "side": {"side": {"v0_side": [0.0, 0.002, 0.005, 0.01, 0.02, 0.05], "q_side": [0.0, 1e-5, 5e-5, 2e-4]}},
+    # global map-pick bonus (round-logit units), added after the pick test (pick_advantage.json)
+    "pick": {"pick": {"pick_bonus": [0.0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08]}},
 }
 TRAIN, TEST = (2024, 2025), 2026
 
@@ -87,7 +94,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--set", default="rebuild", choices=sorted(SETS),
+                    help="which fix set to evaluate against v3 (default: the four rebuilt-roster fixes)")
     a = ap.parse_args()
+    fixes = SETS[a.set]
     t0 = time.time()
     out_dir = Path(a.out).parent
     D, perf, ms = load(a.db), load_perf(a.db), load_matches(a.db)
@@ -97,6 +107,7 @@ def main() -> None:
             eval_ms[m["match_id"]].update(event_id=m["event_id"], t=m["t"])
     table = MapTable()
     t2 = load_t2(out_dir / "t2_player_priors.json")
+    picks = load_picks(a.db)
     v3 = EngineParams(**json.loads((out_dir / "strength_timeline.tuning.json").read_text())["p3"])
 
     cache: dict = {}
@@ -104,7 +115,7 @@ def main() -> None:
     def preds(p: EngineParams, until: int) -> dict:
         k = (json.dumps(asdict(p), sort_keys=True), until)
         if k not in cache:
-            cache[k] = run(D, perf, p, table, eval_ms, until=until, t2=t2)[0]
+            cache[k] = run(D, perf, p, table, eval_ms, until=until, t2=t2, picks=picks)[0]
         return cache[k]
 
     def score(p: EngineParams, seasons=TRAIN) -> float:
@@ -114,24 +125,24 @@ def main() -> None:
                  "v3": {"params": asdict(v3), "train": score(v3)}}
     print(f"v3 train {res['v3']['train']:.5f}  ({time.time() - t0:.0f}s)", flush=True)
     alone = {}
-    for f, grid in FIXES.items():
+    for f, grid in fixes.items():
         p, s = descent(score, v3, grid, f"alone:{f}")
         alone[f] = p
         res[f"alone_{f}"] = {"params": {k: getattr(p, k) for k in grid}, "train": s}
-    union = {k: v for g in FIXES.values() for k, v in g.items()}
+    union = {k: v for g in fixes.values() for k, v in g.items()}
     joint, s_joint = descent(score, v3, union, "joint")
     res["joint"] = {"params": {k: getattr(joint, k) for k in union}, "train": s_joint,
                     "train_2024": score(joint, (2024,)), "train_2025": score(joint, (2025,))}
     keep = []
-    for f, grid in FIXES.items():
+    for f, grid in fixes.items():
         p = replace(joint, **{k: getattr(v3, k) for k in grid})
         d24, d25 = score(p, (2024,)) - score(joint, (2024,)), score(p, (2025,)) - score(joint, (2025,))
         res[f"loo_{f}"] = {"train": score(p), "worse_2024": d24, "worse_2025": d25, "keep": d24 > 0 and d25 > 0}
         if d24 > 0 and d25 > 0:
             keep.append(f)
-    final = replace(joint, **{k: getattr(v3, k) for f, g in FIXES.items() if f not in keep for k in g})
-    if set(keep) != set(FIXES):
-        final, _ = descent(score, final, {k: v for f in keep for k, v in FIXES[f].items()}, "final")
+    final = replace(joint, **{k: getattr(v3, k) for f, g in fixes.items() if f not in keep for k in g})
+    if set(keep) != set(fixes):
+        final, _ = descent(score, final, {k: v for f in keep for k, v in fixes[f].items()}, "final")
     res["keep"] = keep
     res["final"] = {"params": asdict(final), "train": score(final)}
     print(f"keep {keep}  ({time.time() - t0:.0f}s)", flush=True)
@@ -170,7 +181,7 @@ def main() -> None:
     res["test_2026"] = t26
     res["runtime_s"] = time.time() - t0
     Path(a.out).write_text(json.dumps(res, indent=1, default=float))
-    (out_dir / "rebuild_fixes.final_params.json").write_text(json.dumps({"params": asdict(final)}))
+    Path(a.out).with_suffix(".final_params.json").write_text(json.dumps({"params": asdict(final)}))
     for name in ("all", "rebuilt_first60d", "other"):
         x = t26[name]
         print(name, x["n"])

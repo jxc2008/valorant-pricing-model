@@ -104,8 +104,23 @@ def load_t2(path: Path) -> dict[int, float]:
     return {int(r["player_id"]): float(r["mu"]) - c for r in rows}
 
 
+def load_picks(db: str) -> dict[tuple[int, str], int]:
+    """(match_id, map) -> team id that picked it: parsed veto text, falling back to map_results.picked_by_id."""
+    from scripts.veto_parse import parse_veto  # noqa: PLC0415
+    con = sqlite3.connect(db)
+    tag = dict(con.execute("SELECT team_id, tag FROM teams"))
+    out: dict = {(mid, n): pb for mid, n, pb in con.execute(
+        "SELECT match_id, map_name, picked_by_id FROM map_results WHERE picked_by_id IS NOT NULL")}
+    for mid, text, t1, t2 in con.execute("SELECT match_id, veto_text, team1_id, team2_id FROM research_matches"):
+        v = parse_veto(text or "", {t1: tag.get(t1), t2: tag.get(t2)})
+        if v is not None:
+            for t, m in v.picks():
+                out.setdefault((mid, m), t)
+    return out
+
+
 def run(D: dict, perf: dict, params: EngineParams, table: MapTable, eval_ms: dict, until: int,
-        snap_season: int | None = None, t2: dict | None = None) -> tuple[dict, list]:
+        snap_season: int | None = None, t2: dict | None = None, picks: dict | None = None) -> tuple[dict, list]:
     """Chronological walk: predict each eval match from the pre-match state, then update on its maps.
     With snap_season, also snapshot every team of that season at each new match day."""
     eng = Engine(params)
@@ -141,19 +156,24 @@ def run(D: dict, perf: dict, params: EngineParams, table: MapTable, eval_ms: dic
             A, B = Team(a, fa, ra), Team(b, fb, rb)
             pm = {}
             for mp in em["pool"]:
-                d, dv, dl, _ = eng.predict_map(A, B, mp, m["t"], m["season"])
+                d, dv, dl, _ = eng.predict_map(A, B, mp, m["t"], m["season"], pick_sign(picks, m, mp))
                 pm[mp] = table.map_p(d, dv, dl)
             pred[m["match_id"]] = {"series": series_p([pm[x] for x in em["pool"]], em["best_of"]), "maps": pm}
         for g, mp, (k1, n1, k2, n2) in m["games"]:
             f1, f2 = D["fives"].get((g, a)), D["fives"].get((g, b))
             if f1 and f2 and n1 + n2 > 0:
                 eng.update_map(Team(a, f1, ra), Team(b, f2, rb), mp, m["t"], m["season"], (k1, n1), (k2, n2),
-                               perf.get(g))
+                               perf.get(g), pick_sign(picks, m, mp))
                 if m["season"] == snap_season:
                     last_five[a], last_five[b] = f1, f2
     if snap_season is not None and day is not None:  # end of season, after the last day's matches
         snaps.append(snapshot(eng, D, table, day + 1, snap_season, season_teams, last_five, first_five))
     return pred, snaps
+
+
+def pick_sign(picks: dict | None, m: dict, mp: str) -> int:
+    pb = picks.get((m["match_id"], mp)) if picks else None
+    return 1 if pb == m["a"] else -1 if pb == m["b"] else 0
 
 
 def snapshot(eng: Engine, D: dict, table: MapTable, day: int, season: int, teams: set,
@@ -262,9 +282,10 @@ def main() -> None:
     print(f"loaded ({time.time() - t0:.0f}s)", flush=True)
 
     def score(p: EngineParams) -> float:
-        return map_ll(run(D, perf, p, table, eval_ms, until=2025, t2=t2)[0], eval_ms, TRAIN)
+        return map_ll(run(D, perf, p, table, eval_ms, until=2025, t2=t2, picks=picks)[0], eval_ms, TRAIN)
 
     t2 = load_t2(Path(a.t2)) if a.t2 else {}
+    picks = load_picks(a.db)
     ckpt = Path(a.out).with_suffix(".tuning.json")
     if a.params:
         p3, log = EngineParams(**json.loads(Path(a.params).read_text())["params"]), []
@@ -280,7 +301,7 @@ def main() -> None:
     train_ll = {"b": score(pb), "v3": score(p3)}
     print(f"2024-25 map LL  b {train_ll['b']:.5f}  v3 {train_ll['v3']:.5f}  ({time.time() - t0:.0f}s)", flush=True)
 
-    pred3, snaps = run(D, perf, p3, table, eval_ms, until=TEST, snap_season=TEST, t2=t2)
+    pred3, snaps = run(D, perf, p3, table, eval_ms, until=TEST, snap_season=TEST, t2=t2, picks=picks)
     predb, _ = run(D, perf, pb, table, eval_ms, until=TEST)
     pin = json.loads(PIN.read_text()) if PIN.exists() else {}
     res = score_2026({"v3": pred3, "b": predb}, eval_ms, pin)

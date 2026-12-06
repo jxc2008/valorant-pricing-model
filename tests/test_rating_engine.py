@@ -85,3 +85,20 @@ def test_stats_tilt_is_zero_sum_within_team() -> None:
     assert s == pytest.approx(s0)
     assert e.players[1].mu > e.players[4].mu
     assert e.strength(A, 1.0, 2024)[0] == pytest.approx(e0.strength(A, 1.0, 2024)[0])
+
+
+def test_side_lean_learns_attack_bias() -> None:
+    e = Engine(EngineParams(v0_side=0.02))
+    for i in range(20):  # A wins attack halves, loses defence halves, against a neutral B
+        e.update_map(A, B, "Bind", float(i), 2024, a_atk=(9, 12), a_def=(3, 12))
+    assert e.sides[1].mu > 0
+    _, _, dl, _ = e.predict_map(A, B, "Bind", 21.0, 2024)
+    _, _, dl0, _ = Engine().predict_map(A, B, "Bind", 21.0, 2024)
+    assert dl > dl0
+
+
+def test_pick_bonus_favours_picker() -> None:
+    e = Engine(EngineParams(pick_bonus=0.05))
+    d_a, _, _, _ = e.predict_map(A, B, "Bind", 0.0, 2024, pick=1)
+    d_b, _, _, _ = e.predict_map(A, B, "Bind", 0.0, 2024, pick=-1)
+    assert d_a == pytest.approx(0.05) and d_b == pytest.approx(-0.05)
