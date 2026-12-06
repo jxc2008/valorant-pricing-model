@@ -38,6 +38,14 @@ This extends engine (b) (`src/rating/engine.py`) with c_X, the churn-scaled rese
 - Eco rounds enter at a fitted weight w_eco ≤ 1, around the fixed buy-state baseline (gun side 0.822).
 - Rounds within a map stay down-weighted by κ, because they aren't independent.
 
+**Player stats steer the split within a team (option 1, approved).** Team round results still decide how much the team's total strength moves after a map. Each player's share of that move is tilted by their per-map stats, adjusted for the opponent and the agent role.
+- The tilt uses vlr Rating 2.0, KAST, and first kills minus first deaths.
+- It does not stack kills, ACS and ADR. Damage is mostly explained by kills (about 80%), so using them together counts kills twice.
+- The sum of the five players' moves is unchanged, so the stats only decide who gets the credit.
+- The tilt strength τ is fitted.
+
+**Pistol skill [candidate].** A team-level pistol offset, used on rounds 1 and 13 only. It is kept only if it improves validation log loss.
+
 **Time and patches** (as you chose: decay only, no separate form term):
 - Recency: variance grows each day (q_*) and at the season boundary. The rates are fit, not assumed.
 - Major patch dates: every rating's variance gets inflated (v_patch).
@@ -73,6 +81,8 @@ The test uses pre-match ratings, so the strength gap is controlled: teams pick m
 | Per-round winner and side | 104,737 rounds | — |
 | Veto text | 1,942 matches | Parser for the pick/ban sequence |
 | Lineups | 9,870 map-team rows | — |
+| Per-player per-map stats | 49,368 rows, all 4,938 maps (rating2, ACS, KAST, ADR, FK, FD, agent) | — |
+| Event stats pages (vlr, sortable) | — | **Not for the tilt:** event totals include matches after the one being priced, which would leak future data. They may be useful for tier-2 newcomer priors (1 page per event, ask first). |
 | Buy state per round | only `match_round_data` (712 rounds, ~30 maps): too few | **Pilot: vlr economy tab, ~200 most recent matches (approved).** Measure the out-of-sample log-loss gain from economy weighting on those, then ask before scraping the remaining ~1,750. |
 | Patch dates / map reworks | none | A hand-entered `data/patches.json` (date, major y/n, maps changed) |
 | Tier-2 | 136–166 player priors | See §6 |
@@ -84,7 +94,7 @@ The test uses pre-match ratings, so the strength gap is controlled: teams pick m
   - 2026 has already been looked at in earlier rounds (v2, (b), ablation), so it is not a clean holdout.
   - The clean test is 2027 forward, via shadow quoting once you approve that.
 - **Baselines:** v2 (current shadow), (b), the Pinnacle close (where it exists, 579 matches in 2026).
-- **Ablation ladder:** add one component at a time (c_X/churn → economy → patches → veto → π). Keep a component only if 2025 validation log loss improves. Report each step on 2026.
+- **Ablation ladder:** add one component at a time (c_X/churn → stats tilt τ → pistol offset → economy → patches → veto → π). Keep a component only if 2025 validation log loss improves. Report each step on 2026.
 - **Tier 2, re-tested on outcomes [default].** The round-4 result (tier-2 worsened the fit to the close, +0.89 pts) was scored against the close, not results. Add the tier-2 maps with the tier offset and keep them only if validation outcome log loss improves.
 
 ### How much to trust the Pinnacle close (2026, cached, `thunderedge/research/pin_efficiency.py`)
