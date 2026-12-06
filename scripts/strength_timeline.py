@@ -94,11 +94,22 @@ def load_meta(db: str) -> dict:
 
 
 # ---------------------------------------------------------------------------------- run
+def load_t2(path: Path) -> dict[int, float]:
+    """Tier-2 newcomer signal: the tier-2 engine's pre-debut player mean, centred on the mean over players
+    who debuted in 2025 (so 2026 debutants do not set the centre). Pre-debut data only."""
+    if not path.exists():
+        return {}
+    rows = json.loads(path.read_text())["rows"]
+    c = float(np.mean([r["mu"] for r in rows if r["first_t1_season"] == 2025]))
+    return {int(r["player_id"]): float(r["mu"]) - c for r in rows}
+
+
 def run(D: dict, perf: dict, params: EngineParams, table: MapTable, eval_ms: dict, until: int,
-        snap_season: int | None = None) -> tuple[dict, list]:
+        snap_season: int | None = None, t2: dict | None = None) -> tuple[dict, list]:
     """Chronological walk: predict each eval match from the pre-match state, then update on its maps.
     With snap_season, also snapshot every team of that season at each new match day."""
     eng = Engine(params)
+    eng.t2_prior = t2 or {}
     pred: dict = {}
     snaps: list = []
     last_five: dict = {}
@@ -233,6 +244,8 @@ def main() -> None:
     ap.add_argument("--db", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--params-b", default=None, help="rating_eval.json holding params_b (default: next to --out)")
+    ap.add_argument("--params", default=None, help="JSON with {'params': {...}}: skip tuning, use these")
+    ap.add_argument("--t2", default=None, help="t2_player_priors.json (newcomer tier-2 signal)")
     a = ap.parse_args()
     t0 = time.time()
     D = load(a.db)
@@ -249,10 +262,13 @@ def main() -> None:
     print(f"loaded ({time.time() - t0:.0f}s)", flush=True)
 
     def score(p: EngineParams) -> float:
-        return map_ll(run(D, perf, p, table, eval_ms, until=2025)[0], eval_ms, TRAIN)
+        return map_ll(run(D, perf, p, table, eval_ms, until=2025, t2=t2)[0], eval_ms, TRAIN)
 
+    t2 = load_t2(Path(a.t2)) if a.t2 else {}
     ckpt = Path(a.out).with_suffix(".tuning.json")
-    if ckpt.exists():
+    if a.params:
+        p3, log = EngineParams(**json.loads(Path(a.params).read_text())["params"]), []
+    elif ckpt.exists():
         c = json.loads(ckpt.read_text())
         p3, log = EngineParams(**c["p3"]), c["log"]
         print("reusing tuning checkpoint", flush=True)
@@ -264,7 +280,7 @@ def main() -> None:
     train_ll = {"b": score(pb), "v3": score(p3)}
     print(f"2024-25 map LL  b {train_ll['b']:.5f}  v3 {train_ll['v3']:.5f}  ({time.time() - t0:.0f}s)", flush=True)
 
-    pred3, snaps = run(D, perf, p3, table, eval_ms, until=TEST, snap_season=TEST)
+    pred3, snaps = run(D, perf, p3, table, eval_ms, until=TEST, snap_season=TEST, t2=t2)
     predb, _ = run(D, perf, pb, table, eval_ms, until=TEST)
     pin = json.loads(PIN.read_text()) if PIN.exists() else {}
     res = score_2026({"v3": pred3, "b": predb}, eval_ms, pin)
