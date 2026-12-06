@@ -126,3 +126,17 @@ n = 579 matches, 16 events. Coin flip log loss = 0.693.
 - **BO5:** the same machinery with a 7-map veto sequence.
 - **Draws/forfeits:** excluded.
 - **Overtime:** handled by the existing dynamic program; ratings learn from regulation rounds only (rounds 1–24), per CLAUDE.md.
+
+## 9. Results log (2026-12-06; all tuned on 2024-25 only, 2026 reported once)
+
+| Component | 2024-25 | 2026 (vs v3) | Status |
+|---|---|---|---|
+| Stats tilt (rate 0.05, scale 1) | map LL 0.67275 -> 0.67190 | series -0.0042 [-0.0105, +0.0025] vs (b) | **on (v3)** |
+| Team offset with churn reset | worse at every setting | - | off |
+| Newcomer prior / season shrink / early boost | fail keep rule | within +/-0.0004 | off |
+| Rebuild penalty (0.1, 60 d) | passes keep rule | series +0.0010 [-0.0047, +0.0072] | off (no 2026 gain) |
+| Team attack/defence lean | worse at every setting | - | off |
+| Map-pick bonus 0.03 | pick excess +2.5 pts [+0.7, +4.3], n=2,001 | map LL -0.0010 [-0.0031, +0.0010] | **on for per-map quotes only** (`src/rating/prematch.py`) |
+| Veto model (`src/rating/veto.py`) | ban/pick choice LL beats uniform and history-only | series vs pool mean -0.0001 [-0.0003, 0.0000]; map-position markets -0.0010 [-0.0033, +0.0014] | **use for map-position quotes**; series unaffected |
+| Tier-2 maps (VCL 2025-26) | 2025 map LL -0.0001 | series +0.0021 [-0.0124, +0.0152] | off |
+| Economy filtering (pilot, 200 matches) | dropping eco rounds or keeping only same-buy rounds worsens predictions | - | off; remaining ~1,750 pages not needed |
