@@ -51,3 +51,37 @@ def test_dp_table_matches_production_dp() -> None:
     for a, d in ((0.0, 0.0), (0.4, -0.2), (-1.1, 0.7)):
         assert float(t(a, d)) == pytest.approx(dp_map_p(a, d), abs=1e-3)
     assert float(t(0.0, 0.0)) == pytest.approx(0.5, abs=1e-9)
+
+
+def test_v3_defaults_add_no_team_state() -> None:
+    e = Engine()
+    perf = {i: float(i) for i in range(1, 11)}
+    e.update_map(A, B, "Ascent", 0.0, 2024, a_atk=(9, 12), a_def=(4, 6), perf=perf)
+    assert e.teams == {} and e.team_five == {}
+    e2 = Engine()
+    e2.update_map(A, B, "Ascent", 0.0, 2024, a_atk=(9, 12), a_def=(4, 6))
+    assert all(e.players[q].mu == e2.players[q].mu for q in e2.players)
+
+
+def test_team_offset_resets_with_churn() -> None:
+    e = Engine(EngineParams(v0_team=0.05))
+    for i in range(5):
+        e.update_map(A, B, "Ascent", float(i), 2024, a_atk=(10, 12), a_def=(8, 12))
+    mu_full, _ = e._peek_team(A, 5.0, 2024)
+    assert mu_full > 0
+    a2 = Team(1, (1, 2, 3, 21, 22), "emea")  # two of five replaced
+    mu_churn, var_churn = e._peek_team(a2, 5.0, 2024)
+    assert mu_churn == pytest.approx(mu_full * 0.6)
+    assert var_churn > e._peek_team(A, 5.0, 2024)[1]
+
+
+def test_stats_tilt_is_zero_sum_within_team() -> None:
+    p = EngineParams(tilt_rate=0.1, tilt_scale=1.0)
+    e, e0 = Engine(p), Engine(EngineParams())
+    perf = {1: 0.4, 2: 0.0, 3: 0.0, 4: -0.2, 5: -0.2, 6: 0.0, 7: 0.0, 8: 0.0, 9: 0.0, 10: 0.0}
+    for eng in (e, e0):
+        eng.update_map(A, B, "Ascent", 0.0, 2024, a_atk=(9, 12), a_def=(4, 6), perf=perf)
+    s, s0 = (sum(x.players[q].mu for q in A.five) for x in (e, e0))
+    assert s == pytest.approx(s0)
+    assert e.players[1].mu > e.players[4].mu
+    assert e.strength(A, 1.0, 2024)[0] == pytest.approx(e0.strength(A, 1.0, 2024)[0])

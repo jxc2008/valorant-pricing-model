@@ -19,6 +19,16 @@ independent). Variances inflate with time (``q_*`` per day), at season boundarie
 
 Pre-match output: for each map, the mean/variance of the strength difference d and delta_m,
 which the caller turns into round probabilities for the production map DP (see dp_table.py).
+
+v3 extensions (PRICING_SPEC §2), all off at the defaults so (b) is reproduced exactly:
+  team offset   c_X        S_X gains + c_X when ``v0_team > 0``. When X's five changes, by share
+                           ``churn`` of players replaced: mu *= (1 - churn), var += churn * v0_team
+                           (capped at v0_team). Drift ``q_team`` per day, plus ``v_offseason``.
+  stats tilt               after each map's Newton step, within each side's five (zero-sum, so the
+                           team total set by the round results is unchanged):
+                             theta_p += tilt_rate * [tilt_scale * (s_p - mean s) - (theta_p - mean theta)]
+                           s_p = the player's per-map performance (caller-supplied; agent-adjusted
+                           vlr rating). Bounded: relative ratings relax toward tilt_scale x relative form.
 """
 from __future__ import annotations
 
@@ -42,6 +52,10 @@ class EngineParams:
     v0_tier: float = 0.25
     kappa: float = 0.5
     newton_steps: int = 2
+    v0_team: float = 0.0
+    q_team: float = 0.0
+    tilt_rate: float = 0.0
+    tilt_scale: float = 1.0
 
 
 @dataclass
@@ -70,15 +84,17 @@ class Engine:
     tiers: dict[int, _State] = field(default_factory=dict)
     teammap: dict[tuple[int, str], _State] = field(default_factory=dict)
     maps: dict[str, _State] = field(default_factory=dict)
+    teams: dict[int, _State] = field(default_factory=dict)
+    team_five: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ priors / time
     def _cap_v0(self, kind: str) -> float:
         return {"player": self.p.v0_player, "region": self.p.v0_region, "tier": self.p.v0_tier,
-                "teammap": self.p.v0_teammap, "map": self.p.v0_map}[kind]
+                "teammap": self.p.v0_teammap, "map": self.p.v0_map, "team": self.p.v0_team}[kind]
 
     def _q(self, kind: str) -> float:
         return {"player": self.p.q_player, "region": self.p.q_region, "tier": 0.0,
-                "teammap": self.p.q_teammap, "map": 1e-6}[kind]
+                "teammap": self.p.q_teammap, "map": 1e-6, "team": self.p.q_team}[kind]
 
     def _peek(self, kind: str, s: _State | None, t: float, season: int,
               new_mu: float = 0.0) -> tuple[float, float]:
@@ -87,9 +103,20 @@ class Engine:
         if s is None:
             return new_mu, v0
         var = s.var + self._q(kind) * max(0.0, t - s.t)
-        if kind == "player" and season > s.season:
+        if kind in ("player", "team") and season > s.season:
             var += self.p.v_offseason
         return s.mu, min(var, v0 if kind != "player" else max(v0, s.var))
+
+    def _peek_team(self, side: Team, t: float, season: int) -> tuple[float, float]:
+        """Team offset as of t for this five: partial reset by the share of the five replaced."""
+        mu, var = self._peek("team", self.teams.get(side.team_id), t, season)
+        prev = self.team_five.get(side.team_id)
+        if prev is not None:
+            churn = 1.0 - len(set(prev) & set(side.five)) / len(side.five)
+            if churn > 0:
+                mu *= 1.0 - churn
+                var = min(self.p.v0_team, var + churn * self.p.v0_team)
+        return mu, var
 
     def _new_player_mu(self, five: tuple[int, ...], t: float, season: int) -> float:
         known = [self._peek("player", self.players[q], t, season)[0] for q in five if q in self.players]
@@ -111,7 +138,18 @@ class Engine:
         if self.p.v0_teammap > 0:
             mu, var = self._peek("teammap", self.teammap.get((side.team_id, map_name)), t, season)
             out.append(("teammap", (side.team_id, map_name), sign, mu, var))
+        if self.p.v0_team > 0:
+            mu, var = self._peek_team(side, t, season)
+            out.append(("team", side.team_id, sign, mu, var))
         return out
+
+    # ------------------------------------------------------------------ strength readout
+    def strength(self, side: Team, t: float, season: int) -> tuple[float, float]:
+        """Map-neutral strength S_X (mean, var) as of t: mean player theta + team offset + region
+        (+ tier). Team x map offsets are excluded (they are map-specific)."""
+        comps = [c for c in self._components(side, 1.0, "", t, season) if c[0] != "teammap"]
+        return (float(sum(c * m for _, _, c, m, _ in comps)),
+                float(sum(c * c * v for _, _, c, _, v in comps)))
 
     @staticmethod
     def _merge(comps: list[tuple[str, object, float, float, float]]
@@ -146,9 +184,11 @@ class Engine:
 
     # ------------------------------------------------------------------ update
     def update_map(self, a: Team, b: Team, map_name: str, t: float, season: int,
-                   a_atk: tuple[int, int], a_def: tuple[int, int]) -> None:
+                   a_atk: tuple[int, int], a_def: tuple[int, int],
+                   perf: dict[int, float] | None = None) -> None:
         """Update from one map. a_atk = (rounds A won while attacking, rounds A attacked),
-        a_def likewise for A defending. Regulation rounds only."""
+        a_def likewise for A defending. Regulation rounds only. ``perf``: player -> per-map
+        performance for the stats tilt (used only when tilt_rate > 0 and a side's five is complete)."""
         comps = self._components(a, 1.0, map_name, t, season) + self._components(b, -1.0, map_name, t, season)
         dm, dv = self._peek("map", self.maps.get(map_name), t, season)
         comps.append(("map", map_name, 0.0, dm, dv))
@@ -175,6 +215,16 @@ class Engine:
             m = m + np.linalg.solve(H, g)
         post_var = np.diag(np.linalg.inv(H))
         store = {"player": self.players, "region": self.regions, "tier": self.tiers,
-                 "teammap": self.teammap, "map": self.maps}
+                 "teammap": self.teammap, "map": self.maps, "team": self.teams}
         for (kind, key), mu_new, v_new in zip(keys, m, post_var, strict=True):
             store[kind][key] = _State(float(mu_new), float(v_new), t, season)  # type: ignore[index]
+        if self.p.v0_team > 0:
+            self.team_five[a.team_id], self.team_five[b.team_id] = a.five, b.five
+        if self.p.tilt_rate > 0 and perf:
+            for side in (a, b):
+                if all(q in perf for q in side.five):
+                    s_bar = sum(perf[q] for q in side.five) / len(side.five)
+                    th_bar = sum(self.players[q].mu for q in side.five) / len(side.five)
+                    for q in side.five:
+                        st = self.players[q]
+                        st.mu += self.p.tilt_rate * (self.p.tilt_scale * (perf[q] - s_bar) - (st.mu - th_bar))
